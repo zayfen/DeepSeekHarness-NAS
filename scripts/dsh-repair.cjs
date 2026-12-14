@@ -597,7 +597,7 @@ async function main() {
           if (body.includes('<head>')) body = body.replace('<head>', `<head>${polyfill}`);
           else body = polyfill + body;
           const resHeaders = { ...proxyRes.headers };
-          delete resHeaders['content-length'];
+          delete resHeaders['transfer-encoding'];
           resHeaders['content-length'] = Buffer.byteLength(body, 'utf-8');
           resHeaders['cache-control'] = 'no-store, no-cache, must-revalidate';
           resHeaders['pragma'] = 'no-cache';
