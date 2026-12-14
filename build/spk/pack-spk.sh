@@ -241,7 +241,7 @@ cat > "$ASSEMBLE/scripts/installer" <<'INSTALLER_EOF'
 PACKAGE_NAME="${SYNOPKG_PKGNAME:-__APP_NAME__}"
 PACKAGE_BASE="/var/packages/${PACKAGE_NAME}/target"
 PACKAGE_SSS="/var/packages/${PACKAGE_NAME}/scripts/start-stop-status"
-PKG_VAR_DIR="/var/packages/${PACKAGE_NAME}/var"
+PKG_VAR_DIR="${SYNOPKG_PKGVAR:-/var/packages/${PACKAGE_NAME}/var}"
 
 # 读取打包内嵌版本号（数据目录按版本隔离：<var>/<version>/）
 # 来源优先级与 bin/start.sh 的 resolve_pkg_version 一致（dsh 包 → npm 产物 → 顶层）。
@@ -271,18 +271,37 @@ pkg_version() {
   return 0
 }
 pkg_version_resolved() {
-  local s v
-  for s in __BRAND_VERSION_ORDER_COMMA__ top; do
+  local s v order="${2:-__BRAND_VERSION_ORDER_COMMA__}"
+  for s in $order top; do
     v="$(pkg_version "$s")"
     [ -n "$v" ] && { echo "$v"; return 0; }
   done
+  [ "${1:-}" != strict ] || return 1
   echo "__FPK_VERSION__"
+}
+
+upgrade_data() {
+  local version order=""
+  if [ "$1" = prepare ] && [ -f "$PACKAGE_BASE/start.sh" ]; then
+    order="$(sed -n 's/^BRAND_VERSION_ORDER="\([^"]*\)".*/\1/p' "$PACKAGE_BASE/start.sh" | head -1 | tr ',' ' ')"
+    case "$order" in *[!a-z\ ]*) return 1 ;; esac
+    for source in $order; do
+      case "$source" in dsh|npm|top) ;; *) echo "[upgrade] 无法识别旧版版本解析顺序" >&2; return 1 ;; esac
+    done
+  fi
+  version="$(pkg_version_resolved strict "$order")" || {
+    echo "[upgrade] 无法确认当前套件版本，已停止迁移" >&2
+    return 1
+  }
+  "$PACKAGE_BASE/bin/node" "$(dirname "$0")/migrate-home.cjs" "$1" \
+    "$PKG_VAR_DIR" "${SYNOPKG_TEMP_UPGRADE_FOLDER:-}" "$version" "__SPK_DATA_VERSION__" \
+    "/var/packages/${PACKAGE_NAME}/var"
 }
 
 # 安装后初始化：版本隔离数据目录 + 权限修复 + dsh 命令软链
 setup_pkg_env() {
   local VER="$(pkg_version_resolved)"
-  mkdir -p "${PKG_VAR_DIR}/${VER}"
+  [ ! -L "${PKG_VAR_DIR}/${VER}" ] && mkdir -p "${PKG_VAR_DIR}/${VER}" || return 1
   chown -R "${PACKAGE_NAME}:system" "${PKG_VAR_DIR}/${VER}" 2>/dev/null || true
   fix_ownership
   link_dsh_cmd
@@ -299,6 +318,7 @@ setup_pkg_env() {
 apply_wizard_ports() {
   local VER="$(pkg_version_resolved)"
   local PORTS_FILE="${PKG_VAR_DIR}/${VER}/ports"
+  [ ! -L "$PORTS_FILE" ] || return 1
   # 最终端口：① 历史 ports 文件（跨升级保留）→ ② 向导值覆盖 → ③ 打包默认兜底
   local _PP="" _DP="" _CP=""
   if [ -f "$PORTS_FILE" ]; then
@@ -313,15 +333,17 @@ apply_wizard_ports() {
   _DP="${_DP:-__SPK_DSH_PORT__}"
   _CP="${_CP:-__SPK_CONTAINER_PORT__}"
 
-  # 写 ports 文件（总是写，反映最终生效端口；服务 start-stop-status 优先读它）
-  mkdir -p "${PKG_VAR_DIR}/${VER}"
-  {
-    echo "# 生效端口（向导值优先，其次历史保留，缺省打包默认）"
-    echo "PROXY_PORT=${_PP}"
-    echo "DSH_PORT=${_DP}"
-    echo "CONTAINER_PORT=${_CP}"
-  } > "$PORTS_FILE"
-  chown "${PACKAGE_NAME}:system" "$PORTS_FILE" 2>/dev/null || true
+  for port in "$_PP" "$_DP" "$_CP"; do
+    case "$port" in ''|*[!0-9]*) echo "[installer] 端口配置无效" >&2; return 1 ;; esac
+  done
+  if [ ! -f "$PORTS_FILE" ] || [ -n "${wizard_proxy_port:-}${wizard_dsh_port:-}${wizard_container_port:-}" ]; then
+    local tmp
+    mkdir -p "${PKG_VAR_DIR}/${VER}" || return 1
+    tmp="$(mktemp "${PORTS_FILE}.XXXXXX")" || return 1
+    printf 'PROXY_PORT=%s\nDSH_PORT=%s\nCONTAINER_PORT=%s\n' "$_PP" "$_DP" "$_CP" > "$tmp" &&
+      mv -f "$tmp" "$PORTS_FILE" || return 1
+    chown "${PACKAGE_NAME}:system" "$PORTS_FILE" 2>/dev/null || true
+  fi
 
   # ── 无条件同步门户入口端口（ui/config 的 port 字段，打包期静态生成）──────
   # DSM 桌面套件图标的「打开」用它；不同步则门户恒指打包默认端口。
@@ -342,7 +364,6 @@ apply_wizard_ports() {
 fix_ownership() {
   chown -R "${PACKAGE_NAME}:system" "${PACKAGE_BASE}" 2>/dev/null || true
   chown -R "${PACKAGE_NAME}:system" "${PACKAGE_BASE}/var" 2>/dev/null || true
-  chown -R "${PACKAGE_NAME}:system" "${PKG_VAR_DIR}" 2>/dev/null || true
 }
 
 link_dsh_cmd() {
@@ -353,8 +374,8 @@ link_dsh_cmd() {
 preinst() { exit 0; }
 
 postinst() {
-  setup_pkg_env
-  apply_wizard_ports
+  [ "${SYNOPKG_PKG_STATUS:-}" != UPGRADE ] || exit 0
+  setup_pkg_env && apply_wizard_ports || exit 1
   exit 0
 }
 
@@ -399,6 +420,7 @@ cleanup_uninstall() {
 }
 
 preuninst() {
+  [ "${SYNOPKG_PKG_STATUS:-}" != UPGRADE ] || exit 0
   # ★ 卸载时置标记 → start.sh stop 输出"已卸载"而不是"DSH 未运行"（避免无谓弹窗 ✗）
   DSH_UNINSTALLING=1 "${PACKAGE_SSS}" stop
   cleanup_uninstall
@@ -406,17 +428,24 @@ preuninst() {
 }
 
 postuninst() {
+  [ "${SYNOPKG_PKG_STATUS:-}" != UPGRADE ] || exit 0
   cleanup_uninstall
   exit 0
 }
 
 preupgrade() {
-  "${PACKAGE_SSS}" stop
+  upgrade_data prepare || {
+    echo "数据迁移失败，旧数据已保留。请检查套件日志、空间和目录权限。"
+    exit 1
+  }
   exit 0
 }
 
 postupgrade() {
-  setup_pkg_env
+  upgrade_data publish && setup_pkg_env && apply_wizard_ports || {
+    echo "升级后数据初始化失败，请保留旧版目录并检查套件日志。"
+    exit 1
+  }
   exit 0
 }
 
@@ -446,27 +475,21 @@ PACKAGE_NAME="${SYNOPKG_PKGNAME}"
 PACKAGE_BASE="/var/packages/${PACKAGE_NAME}/target"
 START_SCRIPT="${PACKAGE_BASE}/start.sh"
 
-# 端口读取优先级：
-#   ① 数据目录 <var>/<当前安装版本>/ports（安装向导 wizard_*_port 写入，跨升级保留）→ 最高
-#   ② 数据目录里【版本号最大】的 <var>/<版本>/ports —— 历史版本残留不能盖过新版。
-#      反例：用 "${SYNOPKG_PKGVAR}"/*/ports 通配取第一个 ✗ 会取到旧版目录。
-#      实测：旧版本目录里的 PROXY_PORT=3080 盖掉了新版的 30800。
-#      后果：门户开在 3080、ui/config 却指向 30800，套件图标点了直接连不上 ✗
-#   ③ 打包默认 target/var/ports → 回退
-PORT_FILE="${PACKAGE_BASE}/var/ports"
-_CUR_VER="$(sed -n 's/^version="\([^"]*\)".*/\1/p' "/var/packages/${PACKAGE_NAME}/INFO" 2>/dev/null | head -1)"
-if [ -n "${_CUR_VER}" ]; then
-  # INFO 的 version 只取前三位（x.y.z），数据目录名是完整串（含 -rc/-alpha 后缀）→ 用前缀匹配
-  for _pf in "${SYNOPKG_PKGVAR}/${_CUR_VER}"*/ports; do
-    [ -f "$_pf" ] && { PORT_FILE="$_pf"; break; }
-  done
-fi
-if [ "${PORT_FILE}" = "${PACKAGE_BASE}/var/ports" ]; then
-  _NEWEST="$(ls -1d "${SYNOPKG_PKGVAR}"/*/ 2>/dev/null | sort -V | tail -1)"
-  [ -n "${_NEWEST}" ] && [ -f "${_NEWEST}ports" ] && PORT_FILE="${_NEWEST}ports"
-fi
+export SYNOPKG_PKGVAR="${SYNOPKG_PKGVAR:-/var/packages/${PACKAGE_NAME}/var}"
+PORT_FILE="${SYNOPKG_PKGVAR}/__SPK_DATA_VERSION__/ports"
+[ -f "$PORT_FILE" ] || PORT_FILE="${PACKAGE_BASE}/var/ports"
+PROXY_PORT=__SPK_PROXY_PORT__
+DSH_PORT=__SPK_DSH_PORT__
+CONTAINER_PORT=__SPK_CONTAINER_PORT__
 if [ -f "$PORT_FILE" ]; then
-  . "$PORT_FILE"
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    case "$value" in ''|*[!0-9]*) continue ;; esac
+    case "$key" in
+      PROXY_PORT) PROXY_PORT="$value" ;;
+      DSH_PORT) DSH_PORT="$value" ;;
+      CONTAINER_PORT) CONTAINER_PORT="$value" ;;
+    esac
+  done < "$PORT_FILE"
 fi
 
 if [ -z "${PROXY_PORT}" ] || [ -z "${DSH_PORT}" ] || [ -z "${CONTAINER_PORT}" ]; then
@@ -518,7 +541,7 @@ running_dsh() {
 start() {
   mkdir -p "${PACKAGE_BASE}/var/logs" "${PACKAGE_BASE}/var/data"
   export HOME="${PACKAGE_BASE}"
-  export DSH_HOME="${PACKAGE_BASE}/.dsh-home/.dsh"
+  export DSH_HOME="${SYNOPKG_PKGVAR}/__SPK_DATA_VERSION__/.dsh"
   "${START_SCRIPT}" start \
     --proxy-port "$PROXY_PORT" \
     --dsh-port "$DSH_PORT" \
@@ -574,8 +597,8 @@ SSS_EOF
 for _hook in preinst postinst preuninst postuninst preupgrade postupgrade; do
   cat > "$ASSEMBLE/scripts/$_hook" <<'HOOK_EOF'
 #!/bin/sh
-. $(dirname $0)/installer
-$(basename $0) > $SYNOPKG_TEMP_LOGFILE
+. "$(dirname "$0")/installer"
+$(basename "$0") > "${SYNOPKG_TEMP_LOGFILE:-/dev/null}"
 HOOK_EOF
 done
 
@@ -585,6 +608,13 @@ sed -i "s/__BRAND_VERSION_ORDER_COMMA__/${CFG_BRAND_VERSION_ORDER//,/ }/g; s/__F
 if grep -rlE "__BRAND_VERSION_ORDER_COMMA__|__FPK_VERSION__|__APP_NAME__|__SPK_PROXY_PORT__|__SPK_DSH_PORT__|__SPK_CONTAINER_PORT__" "$ASSEMBLE/scripts/" 2>/dev/null | grep -q .; then
   echo "[!] scripts 占位符未全部替换" >&2; exit 1
 fi
+
+DATA_VERSION="$(. "$ASSEMBLE/scripts/installer"; PACKAGE_BASE="$TARGET"; pkg_version_resolved)"
+[[ "$DATA_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9._-]+)?$ ]] || {
+  echo "✗ 无法确认套件数据版本: $DATA_VERSION" >&2; exit 1
+}
+sed -i "s/__SPK_DATA_VERSION__/$DATA_VERSION/g" "$ASSEMBLE/scripts/installer" "$ASSEMBLE/scripts/start-stop-status"
+cp "$SCRIPT_DIR/migrate-home.cjs" "$ASSEMBLE/scripts/"
 
 # 门户图标 + 外层 ui/config（与 target 同源）
 mkdir -p "$ASSEMBLE/ui/images"
